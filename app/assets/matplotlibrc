@@ -1,0 +1,19 @@
+# matplotlib 全局配置：中文字体兜底
+#
+# 这个文件会被打进 Modal 沙箱镜像，路径由 MPLCONFIGDIR 决定：
+#   镜像内：/root/.mplconfig/matplotlibrc
+#
+# 为什么放在这里而不是写在生成代码里：
+#   matplotlib 启动时会自动读取 $MPLCONFIGDIR/matplotlibrc，
+#   所以 LLM 生成的任何脚本（甚至 python -c 一行命令）都会继承这份配置，
+#   不需要它记得写 plt.rcParams。
+#
+# 字体来源：fonts-wqy-zenhei（Debian 包，GPLv2 + font exception，允许嵌入图表输出）
+#   字体族名：WenQuanYi Zen Hei
+
+font.family: sans-serif
+font.sans-serif: WenQuanYi Zen Hei, DejaVu Sans
+
+# 负号：DejaVu Sans 之外的中文字体常缺 U+2212（−），
+# 关掉之后 matplotlib 用 ASCII 连字符（-）代替，避免出现方块。
+axes.unicode_minus: False

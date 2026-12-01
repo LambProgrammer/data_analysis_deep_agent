@@ -68,10 +68,44 @@ async def task_sandbox_agent():
             result = await agent.ainvoke(...)
     """
 
-    # 1. 构建预装分析依赖的镜像
+    # 1. 构建预装分析依赖 + 中文字体的镜像
+    #
+    # 为什么装字体（而不是在生成的代码里写 plt.rcParams）：
+    #   - 生成的代码由 LLM 写，会忘、会写错、会被降级路径截断
+    #   - 镜像层配置是确定性的，生成代码"什么都不用做"就能显示中文
+    #
+    # 三个关键点：
+    #   ① apt_install 字体包，让 font_manager 能扫描到
+    #   ② MPLCONFIGDIR + matplotlibrc 让 matplotlib 默认就用它
+    #   ③ 构建期 assert：字体没注册上就让构建失败，而不是运行时才发现方块
+    #
+    # 为什么 add_local_file 要 copy=True：
+    #   Modal 规定 add_local_* 之后不能再跑构建步骤（run_commands），
+    #   否则抛 InvalidError。copy=True 会把文件直接烘进镜像，后续 run_commands 才合法。
+    #   代价是本地文件改动会触发重建 —— 但 matplotlibrc 本来就该随镜像一起版本化。
     image = (
         modal.Image.debian_slim()
+        .apt_install("fonts-wqy-zenhei")
         .pip_install("pandas", "matplotlib", "openpyxl")
+        .env({"MPLCONFIGDIR": "/root/.mplconfig"})
+        .add_local_file(
+            "app/assets/matplotlibrc",
+            "/root/.mplconfig/matplotlibrc",
+            copy=True,
+        )
+        .run_commands(
+            # 单条断言同时验证两件事：① 字体真的装上了（在 fontManager 里）
+            # ② matplotlibrc 真的被读到（rcParams 生效）。任一不满足 → 构建失败，
+            # 不会带着"方块图"上线。
+            "MPLCONFIGDIR=/root/.mplconfig python -c "
+            "\"import matplotlib, matplotlib.font_manager as fm; "
+            "fonts = [f.name for f in fm.fontManager.ttflist]; "
+            "rc = matplotlib.rcParams['font.sans-serif']; "
+            "assert any('WenQuanYi' in n for n in fonts), ('font not installed', fonts[:5]); "
+            "assert any('WenQuanYi' in x for x in rc), ('rc not applied', rc); "
+            "print('[image-check] installed =', [n for n in fonts if 'WenQuanYi' in n]); "
+            "print('[image-check] rc =', rc)\""
+        )
     )
 
     # 2. 查找已部署的 Modal App（确保已执行 modal deploy app/core/modal_app.py）
