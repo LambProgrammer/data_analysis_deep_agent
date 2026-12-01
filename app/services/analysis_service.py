@@ -3,7 +3,7 @@ import logging
 import uuid
 from pathlib import Path
 
-from procrastinate import RetryStrategy
+from procrastinate import JobContext, RetryStrategy
 
 from app.core.dependencies import task_sandbox_agent
 from app.core.queue import app as procrastinate_app
@@ -17,6 +17,10 @@ DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 # 上传文件到沙箱的超时（秒）。见 dependencies.SANDBOX_CREATE_TIMEOUT_S 的说明：
 # Modal 连接异常时底层会重试数分钟才报错，客户侧表现为"点了没反应"。
 UPLOAD_TIMEOUT_S = 120
+
+# 任务最多尝试次数（含首次）。必须与 RetryStrategy.max_attempts 保持一致：
+# 只有到达最后一次才把任务写成 failed，否则会把"还会重试"误报成"失败"。
+MAX_ATTEMPTS = 3
 
 
 def _dump_agent_commands(messages, task_id: str) -> None:
@@ -47,11 +51,12 @@ def _dump_agent_commands(messages, task_id: str) -> None:
 
 @procrastinate_app.task(
     name="run_analysis",
+    pass_context=True,  # 需要 context.job.attempts 判断是不是最后一次尝试
     # 偶发的 TLS 握手失败 / 网络瞬断，不应让客户直接看到"失败"。
     # 3 次尝试 + 指数退避：每次重试都会重新协商连接，可绕开坏节点。
-    retry=RetryStrategy(max_attempts=3, exponential_wait=10),
+    retry=RetryStrategy(max_attempts=MAX_ATTEMPTS, exponential_wait=10),
 )
-async def run_analysis_task(file_path: str, task_id: str):
+async def run_analysis_task(context: JobContext, file_path: str, task_id: str):
     """
     由 Procrastinate Worker 调用的任务函数。
     成功时返回结果字典，失败时自动记录异常。
@@ -204,5 +209,17 @@ async def run_analysis_task(file_path: str, task_id: str):
             )
 
     except Exception as e:
-        await update_task_db(task_id=task_id, status='failed', error=str(e))
+        attempt = context.job.attempts
+        if attempt >= MAX_ATTEMPTS:
+            # 最后一次尝试：确实失败，前端应当停止轮询并提示用户
+            logger.error("任务最终失败（第 %s/%s 次尝试）：%s", attempt, MAX_ATTEMPTS, e)
+            await update_task_db(task_id=task_id, status='failed', error=str(e))
+        else:
+            # 后面还会自动重试，**不能**写成 failed：
+            # 前端一看到 failed 就停止轮询，用户会一直看到过期的"失败"画面，
+            # 即使重试早已成功、产物也已生成。
+            logger.warning(
+                "第 %s/%s 次尝试失败，稍后自动重试：%s", attempt, MAX_ATTEMPTS, e
+            )
+            # 保持 running（下一次尝试开头会再写一次 running 并清空 error）
         raise
