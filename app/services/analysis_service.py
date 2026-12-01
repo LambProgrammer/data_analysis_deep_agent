@@ -1,15 +1,56 @@
+import asyncio
+import logging
 import uuid
 from pathlib import Path
+
+from procrastinate import RetryStrategy
 
 from app.core.dependencies import task_sandbox_agent
 from app.core.queue import app as procrastinate_app
 from app.utils.db import update_task_db
 
+logger = logging.getLogger(__name__)
+
 # 图表保存的固定位置（必须在 ./data/ 下）
 DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 
+# 上传文件到沙箱的超时（秒）。见 dependencies.SANDBOX_CREATE_TIMEOUT_S 的说明：
+# Modal 连接异常时底层会重试数分钟才报错，客户侧表现为"点了没反应"。
+UPLOAD_TIMEOUT_S = 120
 
-@procrastinate_app.task(name="run_analysis")
+
+def _dump_agent_commands(messages, task_id: str) -> None:
+    """
+    尽力把 agent 执行过的命令落盘，便于复盘（例如"为什么这次图是方块"）。
+
+    这是诊断辅助，不是业务逻辑：失败只告警，绝不影响任务结果。
+    """
+    try:
+        commands = []
+        for message in messages:
+            for tool_call in getattr(message, "tool_calls", None) or []:
+                args = tool_call.get("args") or {}
+                command = args.get("command") or args.get("cmd")
+                if command:
+                    commands.append(command if isinstance(command, str) else str(command))
+        if not commands:
+            return
+        dump_path = DATA_DIR / f"{task_id}_code.txt"
+        dump_path.write_text(
+            "\n\n# ---- 下一次执行 ----\n\n".join(commands),
+            encoding="utf-8",
+        )
+        logger.info("[产物] 已保存 agent 执行命令 -> %s", dump_path.name)
+    except Exception as exc:
+        logger.warning("保存 agent 执行命令失败（不影响任务）: %s", exc)
+
+
+@procrastinate_app.task(
+    name="run_analysis",
+    # 偶发的 TLS 握手失败 / 网络瞬断，不应让客户直接看到"失败"。
+    # 3 次尝试 + 指数退避：每次重试都会重新协商连接，可绕开坏节点。
+    retry=RetryStrategy(max_attempts=3, exponential_wait=10),
+)
 async def run_analysis_task(file_path: str, task_id: str):
     """
     由 Procrastinate Worker 调用的任务函数。
@@ -22,14 +63,27 @@ async def run_analysis_task(file_path: str, task_id: str):
     if not str(resolved_path).startswith(str(uploads_dir.resolve())):
         raise ValueError(f"非法的文件路径: {file_path}")
 
+    logger.info("[1/5] 任务开始 task_id=%s file=%s", task_id, Path(file_path).name)
+
     # 更新状态为 running
     await update_task_db(task_id=task_id, status='running')
 
     try:
+        logger.info("[2/5] 创建 Modal 沙箱 ...")
         async with task_sandbox_agent() as (sandbox, agent):
+            logger.info("[3/5] 沙箱就绪，上传文件 ...")
             # ========== 上传文件到沙箱 ==========
             remote_filename = f"/data/{task_id}_{Path(file_path).name}"
-            await sandbox.filesystem.copy_from_local.aio(file_path, remote_filename)
+            try:
+                await asyncio.wait_for(
+                    sandbox.filesystem.copy_from_local.aio(file_path, remote_filename),
+                    timeout=UPLOAD_TIMEOUT_S,
+                )
+            except TimeoutError as exc:
+                raise RuntimeError(
+                    f"上传文件到沙箱超时（>{UPLOAD_TIMEOUT_S}s），可能是 Modal 连接异常"
+                ) from exc
+            logger.info("[4/5] 文件已上传，开始 agent 分析 ...")
 
             # 最新的优化后指令
             input_message = {
@@ -47,6 +101,12 @@ async def run_analysis_task(file_path: str, task_id: str):
                     "- 如果第一次执行代码后出现错误，不要尝试小修小补（如修改单个变量、调整参数）。\n"
                     "- 你应该**根据错误信息，重新设计一段全新的完整代码**，确保逻辑清晰、一步到位，然后立即执行。\n"
                     "- 如果连续两次执行都失败，**立刻停止执行代码**，用中文总结当前已发现的问题和已完成的分析，不要继续尝试。\n\n"
+
+                    "## 字体规则（违反会导致整张图表报废）\n"
+                    "- 环境已预配置好中文字体，**禁止**修改任何 matplotlib 字体设置：\n"
+                    "  不要写 rcParams['font.sans-serif']、rcParams['font.family']、\n"
+                    "  fontproperties、fontfamily。\n"
+                    "- 直接使用默认字体即可，中文会自动正常显示。\n\n"
 
                     "## 输出要求\n"
                     f"- 图表保存为 {task_id}_chart.png，dpi=150，标题/轴标签/图例必须使用中文。\n"
@@ -108,6 +168,11 @@ async def run_analysis_task(file_path: str, task_id: str):
 
             # 无论正常结束还是兜底，最后一条消息即为最终回答
             final_answer = messages[-1].content                                 # type: ignore
+
+            # 尽力把 agent 执行过的命令落盘，便于复盘（失败不影响任务）
+            _dump_agent_commands(messages, task_id)
+
+            logger.info("[5/5] agent 分析结束，回收产物 ...")
 
             # --- 下载产物到本地 ---
             local_chart = DATA_DIR / f"{task_id}_chart.png"
