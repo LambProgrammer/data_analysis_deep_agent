@@ -14,7 +14,11 @@ def get_deepseek_llm():
             raise ValueError("DEEPSEEK_API_KEY 未在 .env 中设置")
         _llm_deepseek = ChatDeepSeek(
             model=config.DEEPSEEK_CHAT,
-            api_key=SecretStr(api_key)
+            api_key=SecretStr(api_key),
+            # 显式超时：SDK 默认 600s，一次卡住的调用会让整个任务挂 10 分钟，
+            # 客户侧表现为"点了没反应"。120s 足够正常分析，超时即失败可重试。
+            timeout=120,
+            max_retries=2,
         )
     return _llm_deepseek
 

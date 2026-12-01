@@ -6,6 +6,7 @@ FastAPI 依赖注入模块。
 只创建一次，避免重复初始化重量级资源（如 LocalShellBackend、Agent）。
 """
 
+import asyncio  # 用于给沙箱创建加超时（避免 TLS 握手失败时长时间挂起）
 from contextlib import asynccontextmanager  # 用于创建异步上下文管理器
 from functools import lru_cache  # 缓存函数调用结果，实现单例模式
 from pathlib import Path
@@ -29,6 +30,10 @@ _root = Path(__file__).resolve().parent.parent.parent  # 项目根目录
 
 # skills 目录的绝对路径
 SKILLS_DIR = _root / "skills"
+
+# 创建沙箱的超时（秒）。正常 10–40 秒即可创建完成；
+# 超过这个时间基本可判定为 Modal 侧连接异常，快速失败比一直等更有价值。
+SANDBOX_CREATE_TIMEOUT_S = 180
 
 
 
@@ -112,11 +117,19 @@ async def task_sandbox_agent():
     app = await modal.App.lookup.aio(APP_NAME)
 
     # 3. 创建沙箱
-    sandbox = await modal.Sandbox.create.aio(
-        app=app,
-        image=image,
-        timeout=600,      # 单个任务最长执行时间（秒）
-        workdir="/data",
+    #
+    # 为什么要包一层 wait_for：
+    #   Modal 的 command router 偶发 TLS 握手失败（unable to get issuer certificate）时，
+    #   底层 gRPC 会一直重试，实测要 5 分钟才抛错。客户侧只看到"点了没反应"。
+    #   这里显式限时，把"卡死"变成"快速失败"，交给任务级 retry 重新协商。
+    sandbox = await asyncio.wait_for(
+        modal.Sandbox.create.aio(
+            app=app,
+            image=image,
+            timeout=600,      # 单个任务最长执行时间（秒）
+            workdir="/data",
+        ),
+        timeout=SANDBOX_CREATE_TIMEOUT_S,
     )
 
 
