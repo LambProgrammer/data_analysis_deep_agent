@@ -49,7 +49,7 @@ async def run_analysis_task(file_path: str, task_id: str):
                     "- 如果连续两次执行都失败，**立刻停止执行代码**，用中文总结当前已发现的问题和已完成的分析，不要继续尝试。\n\n"
 
                     "## 输出要求\n"
-                    f"- 图表保存为 {task_id}_chart.png，dpi=150，所有文字使用英文。\n"
+                    f"- 图表保存为 {task_id}_chart.png，dpi=150，标题/轴标签/图例必须使用中文。\n"
                     f"- 分析报告保存为 {task_id}_analysis.txt，使用中文撰写。\n\n"
 
                     "## 路径约定\n"
