@@ -66,8 +66,16 @@ def build_analysis_prompt(remote_filename: str, task_id: str) -> str:
 
         "## 核心规则（覆盖默认行为，必须严格遵守）\n"
         "1. **直接分析，禁止提前读文件**：用 pandas 直接读取文件，绝对不要先用 read_file 查看内容。\n"
-        "2. **所有操作合并为一次执行**：将数据读取、分析计算、图表绘制、报告写入全部写在一个 python -c 命令中，一次性执行完毕。\n"
-        "3. **结束后直接总结，禁止验证**：代码执行成功后立刻输出最终总结，绝对不要使用 ls、read_file 等命令检查文件。\n\n"
+        "2. **分两步执行，不要合并成一步**：\n"
+        "   · 第 1 步：数据读取 + 分析计算 + 图表绘制，用一次 python -c 完成。\n"
+        "   · 第 2 步：**单独**写报告文件，必须用 heredoc，格式：\n"
+        f"     cat > {task_id}_analysis.txt <<'EOF'\n"
+        "     （报告正文，按下面的五节结构）\n"
+        "     EOF\n"
+        "   · **严禁**在 python -c 里用三引号写长文本：嵌套引号会因 shell 转义失败，"
+        "报 SyntaxError: unterminated triple-quoted string literal，报告就写不出来了。\n"
+        "3. **写完后只做一次存在性确认**：`ls -l` 看一眼报告文件在不在即可；"
+        "不要通读内容，也不要重跑分析。\n\n"
 
         "## 问题解决策略（避免陷入死循环）\n"
         "- 如果第一次执行代码后出现错误，不要尝试小修小补（如修改单个变量、调整参数）。\n"
@@ -112,6 +120,31 @@ def build_analysis_prompt(remote_filename: str, task_id: str) -> str:
         "## 环境\n"
         "python3、pandas、matplotlib、openpyxl 已预装，直接 import 使用。"
     )
+
+
+def ensure_report_file(report_path: Path, final_answer: str) -> bool:
+    """
+    保证报告文件存在：agent 没写出来时，用它的最终回答兜底生成一份。
+
+    为什么需要兜底：
+      交付链路里「有一份能下载的报告」比「结构完美但文件不存在」重要得多。
+      实测中 agent 用 python -c 拼长文本时会踩 shell 转义，
+      报 SyntaxError: unterminated triple-quoted string literal，报告直接丢失。
+
+    返回：是否走了兜底（True = 原本缺失，已补写）。
+    """
+    if report_path.exists():
+        return False
+
+    logger.warning("[兜底] 报告文件缺失，改用 agent 最终回答生成：%s", report_path.name)
+    report_path.write_text(
+        "（说明：本报告由 agent 的最终回答自动生成。"
+        "原始报告文件写入失败，常见原因是长文本在 shell 中被转义破坏。）\n\n"
+        + final_answer,
+        encoding="utf-8",
+    )
+    logger.info("[兜底] 已生成报告 -> %s", report_path.name)
+    return True
 
 
 @procrastinate_app.task(
@@ -234,6 +267,10 @@ async def run_analysis_task(context: JobContext, file_path: str, task_id: str):
                 await sandbox.filesystem.copy_to_local.aio(report_remote, str(local_report))
             except Exception as e:
                 final_answer += f"\n\n（注意：报告下载失败 ({type(e).__name__}: {e})）"
+
+            # 兜底：agent 没写出报告文件时（常见于长文本被 shell 转义搞坏），
+            # 用它自己的最终回答生成一份报告，避免"有图无报告"的交付缺口。
+            ensure_report_file(local_report, final_answer)
 
             # 更新数据库 tasks 表
             await update_task_db(
