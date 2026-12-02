@@ -57,6 +57,10 @@
             <h4>生成图表</h4>
             <img id="chartImage" src="" alt="图表" />
         </div>
+        <div id="reportSection" style="display:none;">
+            <h4>分析报告</h4>
+            <p><a id="reportLink" href="#" download>⬇ 下载报告（Markdown，可直接转 PDF）</a></p>
+        </div>
     </div>
 
     <script>
@@ -68,6 +72,8 @@
         const analysisSummary = document.getElementById('analysisSummary');
         const chartSection = document.getElementById('chartSection');
         const chartImage = document.getElementById('chartImage');
+        const reportSection = document.getElementById('reportSection');
+        const reportLink = document.getElementById('reportLink');
 
         uploadBtn.addEventListener('click', async () => {
             const file = fileInput.files[0];
@@ -109,6 +115,10 @@
                         chartSection.style.display = 'block';
                         chartImage.src = '/analysis/' + taskId + '/chart';
                     }
+
+                    // 报告下载（Markdown）
+                    reportSection.style.display = 'block';
+                    reportLink.href = '/analysis/' + taskId + '/report';
                 } else if (statusData.status === 'failed') {
                     clearInterval(pollInterval);
                     taskStatus.textContent = '失败';

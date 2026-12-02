@@ -14,12 +14,15 @@
 图表接口：同样从 job result 获取 chart_path
 """
 
+import re
 import shutil
 import uuid
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from app.schemas.analysis import AnalysisResponse, AnalysisResult
 from app.services.analysis_service import run_analysis_task  # 导入只是为了类型，实际由 defer 调用
@@ -48,6 +51,52 @@ router = APIRouter()
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 UPLOAD_DIR = ROOT_DIR / "data" / "uploads"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+# 产物目录（图表、报告都由 worker 写到这里）
+DATA_DIR = ROOT_DIR / "data"
+
+# 匹配「一、数据概览」这类分节标题，用于转成 Markdown 的 ## 标题
+_SECTION_RE = re.compile(r"^([一二三四五六七八九十]+)、\s*(.+?)\s*$")
+# 匹配纯分隔线（==== 或 ----），转 Markdown 时丢掉
+_RULE_RE = re.compile(r"^\s*[=─—-]{3,}\s*$")
+
+
+def to_markdown_report(raw: str, task_id: str) -> str:
+    """
+    把 agent 生成的分节纯文本报告转成 Markdown。
+
+    为什么在下载时转换、不额外落一份 .md：
+      - 报告来源仍是 worker 写的 txt（单一数据源，不会两份不一致）
+      - 转换是纯函数，无副作用，文件小、开销可忽略
+
+    转换规则只做两件事，尽量不改变原文：
+      1. 「一、数据概览」这类行 → `## 一、数据概览`
+      2. 连续的 === / --- 分隔线 → 去掉（Markdown 用 --- 会有歧义）
+    """
+    lines = raw.replace("\r\n", "\n").split("\n")
+    body_lines: list[str] = []
+    for line in lines:
+        if _RULE_RE.match(line):
+            continue
+        matched = _SECTION_RE.match(line.strip())
+        if matched:
+            body_lines.append(f"## {matched.group(1)}、{matched.group(2)}")
+        else:
+            body_lines.append(line)
+
+    body = "\n".join(body_lines).strip("\n")
+    header = (
+        "# 数据分析报告\n\n"
+        f"> 任务编号：`{task_id}`  \n"
+        f"> 生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M')}\n\n"
+        "---\n\n"
+    )
+    footer = (
+        "\n\n---\n\n"
+        "> 本报告为数据描述性分析，结论均基于所提供数据；"
+        "不含预测，不构成经营决策建议。\n"
+    )
+    return header + body + footer
 
 
 # ===========================
@@ -161,3 +210,37 @@ async def get_chart(task_id: str):
         raise HTTPException(status_code=404, detail="图表文件丢失")
 
     return FileResponse(path=chart_path, media_type="image/png", filename=f"{task_id}_chart.png")
+
+
+# ===========================
+# 端点 4：下载分析报告（Markdown）
+# ===========================
+@router.get("/{task_id}/report")
+async def download_report(task_id: str):
+    """
+    下载分析报告（Markdown 格式）。
+
+    为什么按 task_id 推导路径、不新增数据库字段：
+      报告文件名是确定性的 {task_id}_analysis.txt，改 schema 要多一次迁移，
+      收益只有"省一次字符串拼接"，不划算。
+
+    只有任务 completed 且报告文件存在时才返回，否则 404。
+    """
+    task = await get_task_from_db(task_id=task_id)
+    if task is None or task["status"] != "completed":
+        raise HTTPException(status_code=404, detail="报告未生成或任务未完成")
+
+    report_path = DATA_DIR / f"{task_id}_analysis.txt"
+    if not report_path.exists():
+        raise HTTPException(status_code=404, detail="报告文件丢失")
+
+    raw = report_path.read_text(encoding="utf-8", errors="replace")
+    markdown = to_markdown_report(raw, task_id)
+
+    # 中文文件名需要用 RFC 5987 的 filename* 形式，否则部分浏览器会乱码
+    filename = quote(f"分析报告_{task_id[:8]}.md")
+    return Response(
+        content=markdown,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+    )
