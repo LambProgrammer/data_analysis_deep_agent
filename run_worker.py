@@ -25,14 +25,17 @@ from app.utils.db import close_db, init_db
 #    没有它，logging 走 lastResort handler，只放行 WARNING/ERROR。
 #    后果：任务失败时能看到 traceback，但任务成功时终端完全静默
 #    （Job started / Modal 构建进度 / [image-check] 全是 INFO，会被丢弃）。
-# 2) sys.stdout.reconfigure(line_buffering=True)
-#    print() 在非 TTY（被 uv run 接管）下是块缓冲，不设置就不会实时输出。
+# 2) sys.stdout.reconfigure(...)
+#    line_buffering=True：print() 在非 TTY（被 uv run 接管）下是块缓冲，不设置则不实时输出。
+#    errors="replace"：Windows 控制台默认 GBK，遇到 emoji（🚀）会抛 UnicodeEncodeError，
+#    这里兜底成 "?"，避免日志把进程搞崩。
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)-7s %(name)s | %(message)s",
     datefmt="%H:%M:%S",
 )
-sys.stdout.reconfigure(line_buffering=True)
+sys.stdout.reconfigure(line_buffering=True, errors="replace")
+sys.stderr.reconfigure(errors="replace")
 
 
 async def main():

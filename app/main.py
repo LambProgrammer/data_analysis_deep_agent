@@ -6,6 +6,7 @@ FastAPI 应用入口模块。app/main.py
 - 提供根路径健康检查
 """
 
+import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager  # 用于将异步生成器包装为上下文管理器
 
@@ -16,6 +17,17 @@ from fastapi.staticfiles import StaticFiles
 from app.core.queue import app as procrastinate_app
 from app.routes.analysis import router as analysis_router  # 导入分析模块的路由
 from app.utils.db import close_db, init_db
+
+# ===========================
+# 控制台编码兜底（必须在任何 print 之前执行）
+# ===========================
+# Windows 控制台默认是 GBK，遇到 emoji（🚀 / ✅）会抛 UnicodeEncodeError。
+# 在 lifespan 里 print 就会导致整个应用启动失败——这个坑在客户机器上必现。
+# 用 errors="replace" 兜底：GBK 环境下 emoji 显示成 "?"，但不会崩溃；
+# 中文仍按控制台原生编码输出，不会变成乱码。
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(errors="replace")
+    sys.stderr.reconfigure(errors="replace")
 
 # ===========================
 # 应用生命周期管理
