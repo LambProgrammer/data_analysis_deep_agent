@@ -75,7 +75,13 @@ def build_analysis_prompt(remote_filename: str, task_id: str) -> str:
         "   · **严禁**在 python -c 里用三引号写长文本：嵌套引号会因 shell 转义失败，"
         "报 SyntaxError: unterminated triple-quoted string literal，报告就写不出来了。\n"
         "3. **写完后只做一次存在性确认**：`ls -l` 看一眼报告文件在不在即可；"
-        "不要通读内容，也不要重跑分析。\n\n"
+        "不要通读内容，也不要重跑分析。\n"
+        "4. **只允许执行三条命令，禁止任何探索性命令**：\n"
+        "   ① 分析 + 画图（一条 python -c；把 shape/head/describe 这些探索放进这一条里顺便打印）\n"
+        "   ② 写报告（一条 heredoc）\n"
+        "   ③ `ls -l` 确认报告存在\n"
+        "   **严禁**为了「先看看数据长什么样」单独跑一条命令——实测这会把执行步数耗尽，"
+        "直接导致报告写不出来（已有真实故障）。\n\n"
 
         "## 问题解决策略（避免陷入死循环）\n"
         "- 如果第一次执行代码后出现错误，不要尝试小修小补（如修改单个变量、调整参数）。\n"
@@ -201,7 +207,9 @@ async def run_analysis_task(context: JobContext, file_path: str, task_id: str):
 
             config = {
                 "configurable": {"thread_id": thread_id},
-                "recursion_limit": 10  # 足够完成 2 次 execute 的安全限制
+                # 24 步：够 分析+画图 → 失败重试一次 → 写报告 → ls 确认。
+                # 原来是 10，改成分两步写报告后不够用（实测在第 2 步前就耗尽）。
+                "recursion_limit": 24
             }
 
             try:
